@@ -1,4 +1,35 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// ShareLink で履歴の CSV を書き出すためのラッパー
+struct SessionCSVExport: Transferable {
+    let data: Data
+    let filename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .commaSeparatedText) { file in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(file.filename)
+            try file.data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+        .suggestedFileName { $0.filename }
+    }
+}
+
+/// ShareLink で履歴の JSON バックアップを書き出すためのラッパー
+struct SessionJSONExport: Transferable {
+    let data: Data
+    let filename: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { file in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(file.filename)
+            try file.data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+        .suggestedFileName { $0.filename }
+    }
+}
 
 /// 「実戦を保存して新しく始める」シート
 struct SessionSaveSheet: View {
@@ -75,6 +106,35 @@ struct SessionListView: View {
             }
         }
         .navigationTitle("履歴")
+        .toolbar {
+            if !archive.sessions.isEmpty {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        ShareLink(
+                            item: SessionCSVExport(
+                                data: archive.exportCSV(),
+                                filename: "slot-counter-history.csv"
+                            ),
+                            preview: SharePreview("実戦履歴（CSV）", image: Image(systemName: "tablecells"))
+                        ) {
+                            Label("CSV で書き出し", systemImage: "tablecells")
+                        }
+                        ShareLink(
+                            item: SessionJSONExport(
+                                data: archive.exportJSON(),
+                                filename: "slot-counter-backup.json"
+                            ),
+                            preview: SharePreview("実戦履歴バックアップ（JSON）", image: Image(systemName: "doc.text"))
+                        ) {
+                            Label("JSON でバックアップ", systemImage: "doc.text")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("履歴を書き出す")
+                }
+            }
+        }
     }
 }
 

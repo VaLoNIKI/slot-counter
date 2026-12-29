@@ -137,6 +137,51 @@ final class SessionArchive {
         save()
     }
 
+    /// 履歴を CSV 文字列（Excel 向け UTF-8 BOM 付き）に変換する
+    func exportCSV() -> Data {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = .current
+        let header = "日時,店名,台番,機種,G数,BIG,REG,合算,ぶどう,チェリー,単独BIG,重複BIG,単独REG,重複REG"
+        let rows = sessions.map { record -> String in
+            let stats = record.stats
+            let fields: [String] = [
+                formatter.string(from: record.savedAt),
+                record.storeName,
+                record.machineNumber,
+                record.machineTitle,
+                "\(stats.games)",
+                "\(stats.count(.big))",
+                "\(stats.count(.reg))",
+                stats.probability(stats.bonusTotal),
+                "\(stats.count(.grape))",
+                "\(stats.count(.cherry))",
+                "\(stats.bonusCount(.big, .alone))",
+                "\(stats.bonusCount(.big, .cherry))",
+                "\(stats.bonusCount(.reg, .alone))",
+                "\(stats.bonusCount(.reg, .cherry))",
+            ]
+            return fields.map(Self.csvEscape).joined(separator: ",")
+        }
+        let body = ([header] + rows).joined(separator: "\n") + "\n"
+        var data = Data([0xEF, 0xBB, 0xBF])
+        data.append(Data(body.utf8))
+        return data
+    }
+
+    /// 履歴を JSON 文字列に変換する（バックアップ用）
+    func exportJSON() -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return (try? encoder.encode(sessions)) ?? Data("[]".utf8)
+    }
+
+    private static func csvEscape(_ value: String) -> String {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") {
+            return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return value
+    }
+
     private static var fileURL: URL {
         URL.applicationSupportDirectory.appending(path: "sessions.json")
     }

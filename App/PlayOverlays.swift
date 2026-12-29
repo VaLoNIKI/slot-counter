@@ -2,11 +2,14 @@ import MediaPlayer
 import SwiftUI
 
 /// BIG / REG を押したときに、その場に重ねて出す選択肢（アニメーションなし）。
-/// 単独・チェリー重複・判別不能から選ぶ。
+/// 単独・チェリー重複・判別不能から選ぶ。必要なら当選時の総回転数もそのまま入れられる。
 struct BonusPickerOverlay: View {
     let kind: Role
-    let onPick: (BonusOverlap) -> Void
+    let currentTotalHint: Int?
+    let onPick: (BonusOverlap, Int?) -> Void
     let onCancel: () -> Void
+
+    @State private var totalText = ""
 
     var body: some View {
         ZStack {
@@ -18,6 +21,29 @@ struct BonusPickerOverlay: View {
                 Text(kind.label)
                     .font(.subheadline.bold())
                     .foregroundStyle(Theme.softText)
+                HStack(spacing: 8) {
+                    Text("当選時の総回転数")
+                        .font(.caption)
+                        .foregroundStyle(Theme.subtext)
+                    Spacer()
+                    TextField(
+                        currentTotalHint.map { "\($0)" } ?? "任意",
+                        text: $totalText
+                    )
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .font(Theme.figure(20))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 110)
+                    .onChange(of: totalText) { _, newValue in
+                        let digits = newValue.filter(\.isNumber)
+                        if digits != newValue { totalText = digits }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Theme.band, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
                 choice("単独\(kind.label)", .alone, accent: true)
                 choice("チェリー\(kind.label)", .cherry, accent: true)
                 choice("判別不能", .unknown, accent: false)
@@ -39,7 +65,8 @@ struct BonusPickerOverlay: View {
 
     private func choice(_ title: String, _ overlap: BonusOverlap, accent: Bool) -> some View {
         Button {
-            onPick(overlap)
+            let parsed = Int(totalText)
+            onPick(overlap, parsed)
         } label: {
             Text(title)
                 .font(.title3.weight(.black))

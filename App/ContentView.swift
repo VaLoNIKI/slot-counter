@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showMenu = false
     @State private var showHistory = false
     @State private var showVideo = false
+    @State private var showStats = false
     /// 押したときの振動のきっかけ
     @State private var tapCount = 0
 
@@ -34,7 +35,13 @@ struct ContentView: View {
                 header
                 summaryBand
                 if machine == .juggler, let estimate = stats.settingEstimate {
-                    EstimateStrip(estimate: estimate)
+                    Button {
+                        showStats = true
+                    } label: {
+                        EstimateStrip(estimate: estimate)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("タップで詳しい集計を開く")
                 }
                 infoRow
                 Spacer(minLength: 0)
@@ -46,8 +53,8 @@ struct ContentView: View {
             .padding(.bottom, 10)
 
             if let kind = bonusPicker {
-                BonusPickerOverlay(kind: kind) { overlap in
-                    model.recordBonus(kind, overlap: overlap, totalGames: nil)
+                BonusPickerOverlay(kind: kind, currentTotalHint: model.current.currentTotal) { overlap, totalGames in
+                    model.recordBonus(kind, overlap: overlap, totalGames: totalGames)
                     hideOverlays()
                     tapCount += 1
                     sync()
@@ -74,6 +81,16 @@ struct ContentView: View {
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("閉じる") { showHistory = false }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: $showStats) {
+            NavigationStack {
+                StatsDetailView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("閉じる") { showStats = false }
                         }
                     }
             }
@@ -415,7 +432,7 @@ struct EstimateStrip: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("設定\(best)")
                         .font(.system(size: 17, weight: .black))
-                    Text("平均\(String(format: "%.1f", estimate.average)) ・ 4以上 \(SettingEstimateRows.percent(estimate.atLeast(4)))")
+                    Text("割\(String(format: "%.1f%%", estimate.expectedPayout)) ・ 4以上 \(SettingEstimateRows.percent(estimate.atLeast(4)))")
                         .font(.system(size: 13).monospacedDigit())
                         .foregroundStyle(Theme.softText)
                         .lineLimit(1)

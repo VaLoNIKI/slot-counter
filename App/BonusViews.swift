@@ -6,6 +6,8 @@ struct SettingEstimateRows: View {
 
     var body: some View {
         let best = estimate.mostLikely
+        let diff = estimate.expectedDiffCoinsPer1000G
+        let diffText = diff >= 0 ? "+\(diff)枚" : "\(diff)枚"
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text("暫定 設定\(best)")
@@ -13,6 +15,9 @@ struct SettingEstimateRows: View {
                 Text("平均 \(String(format: "%.1f", estimate.average)) ・ 設定4以上 \(Self.percent(estimate.atLeast(4)))")
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(.secondary)
+                Text("推定機械割 \(String(format: "%.1f%%", estimate.expectedPayout))（1000Gあたり \(diffText)）")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(estimate.expectedPayout >= 100.0 ? Theme.ok : .secondary)
             }
             Spacer()
         }

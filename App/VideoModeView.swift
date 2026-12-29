@@ -86,13 +86,39 @@ private enum VideoScripts {
     }
 }
 
-/// WKScriptMessageHandler を直接 VideoBrowser にすると循環参照になるので、閉包だけ持つ中継役
-private final class ScriptMessageRelay: NSObject, WKScriptMessageHandler {
-    var onMessage: (() -> Void)?
+/// WKScriptMessageHandler / WKUIDelegate を直接 VideoBrowser にすると循環参照になるので中継役を分ける
+private final class ScriptMessageRelay: NSObject, WKScriptMessageHandler, WKUIDelegate {
+    var onFullscreen: (() -> Void)?
+    var isAdBlockEnabled: () -> Bool = { true }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        MainActor.assumeIsolated { onMessage?() }
+        MainActor.assumeIsolated { onFullscreen?() }
     }
+
+    /// target="_blank" や window.open を同じ画面で開く（明らかな広告ポップアップは弾く）
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        MainActor.assumeIsolated {
+            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                if isAdBlockEnabled() && VideoAdBlocker.isLikelyAdURL(url) {
+                    return nil
+                }
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+    }
+}
+
+/// 動画モードのブックマーク
+struct VideoBookmark: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var title: String
+    var url: String
 }
 
 // MARK: - ブラウザの状態
@@ -100,27 +126,49 @@ private final class ScriptMessageRelay: NSObject, WKScriptMessageHandler {
 @MainActor
 @Observable
 final class VideoBrowser {
-    static let quickLinks: [(title: String, url: String)] = [
-        ("YouTube", "https://m.youtube.com"),
-        ("TVer", "https://tver.jp"),
-        ("ABEMA", "https://abema.tv"),
+    static let defaultBookmarks: [VideoBookmark] = [
+        VideoBookmark(title: "YouTube", url: "https://m.youtube.com"),
+        VideoBookmark(title: "TVer", url: "https://tver.jp"),
+        VideoBookmark(title: "ABEMA", url: "https://abema.tv"),
     ]
 
     private static let lastURLKey = "videoMode.lastURL"
+    private static let adBlockKey = "videoMode.adBlockEnabled"
+    private static let bookmarksKey = "videoMode.bookmarks"
 
     let webView: WKWebView
     private(set) var canGoBack = false
     private(set) var canGoForward = false
     private(set) var isLoading = false
+    private(set) var pageTitle = ""
     /// アドレス欄に出す文字（今のページの URL）
     var addressText = ""
+    /// 広告ブロックの ON/OFF（初期値 ON）
+    var adBlockEnabled: Bool {
+        didSet {
+            guard adBlockEnabled != oldValue else { return }
+            UserDefaults.standard.set(adBlockEnabled, forKey: Self.adBlockKey)
+            applyAdBlockState(reload: true)
+        }
+    }
+    /// よく使うサイト（ユーザー追加分）
+    private(set) var customBookmarks: [VideoBookmark] = []
     /// サイトが全画面にしようとしたとき
     @ObservationIgnored var onFullscreenRequest: (() -> Void)?
 
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     @ObservationIgnored private let relay = ScriptMessageRelay()
+    @ObservationIgnored private var compiledRuleList: WKContentRuleList?
 
     init() {
+        let initialAdBlock = UserDefaults.standard.object(forKey: Self.adBlockKey) as? Bool ?? true
+        adBlockEnabled = initialAdBlock
+
+        if let data = UserDefaults.standard.data(forKey: Self.bookmarksKey),
+           let decoded = try? JSONDecoder().decode([VideoBookmark].self, from: data) {
+            customBookmarks = decoded
+        }
+
         let configuration = WKWebViewConfiguration()
         // 動画を全画面プレーヤーに切り替えず、ページの中で再生する（ボタンが隠れないように）
         configuration.allowsInlineMediaPlayback = true
@@ -134,15 +182,22 @@ final class VideoBrowser {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         ))
+        controller.addUserScript(WKUserScript(
+            source: VideoAdBlocker.userScript(enabled: initialAdBlock),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
         controller.add(relay, name: VideoScripts.fullscreenMessage)
 
         webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.uiDelegate = relay
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
 
-        relay.onMessage = { [weak self] in self?.onFullscreenRequest?() }
+        relay.onFullscreen = { [weak self] in self?.onFullscreenRequest?() }
+        relay.isAdBlockEnabled = { [weak self] in self?.adBlockEnabled ?? true }
 
         observations = [
             webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
@@ -154,6 +209,9 @@ final class VideoBrowser {
             webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] view, _ in
                 MainActor.assumeIsolated { self?.isLoading = view.isLoading }
             },
+            webView.observe(\.title, options: [.new]) { [weak self] view, _ in
+                MainActor.assumeIsolated { self?.pageTitle = view.title ?? "" }
+            },
             webView.observe(\.url, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated {
                     guard let url = view.url else { return }
@@ -163,8 +221,66 @@ final class VideoBrowser {
             },
         ]
 
-        let last = UserDefaults.standard.string(forKey: Self.lastURLKey) ?? Self.quickLinks[0].url
-        open(last)
+        let last = UserDefaults.standard.string(forKey: Self.lastURLKey) ?? Self.defaultBookmarks[0].url
+        Task { [weak self] in
+            let ruleList = await VideoAdBlocker.compileRuleList()
+            guard let self else { return }
+            self.compiledRuleList = ruleList
+            if self.adBlockEnabled, let ruleList {
+                self.webView.configuration.userContentController.add(ruleList)
+            }
+            self.open(last)
+        }
+    }
+
+    private func applyAdBlockState(reload: Bool) {
+        let controller = webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if adBlockEnabled, let compiledRuleList {
+            controller.add(compiledRuleList)
+        }
+        // 新規ページ読み込み時の初期状態も更新しておく
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(
+            source: VideoScripts.interceptFullscreen,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        controller.addUserScript(WKUserScript(
+            source: VideoAdBlocker.userScript(enabled: adBlockEnabled),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        webView.evaluateJavaScript(VideoAdBlocker.toggleScript(enabled: adBlockEnabled), completionHandler: nil)
+        if reload {
+            webView.reload()
+        }
+    }
+
+    /// 今開いているページをブックマークに追加する
+    func addCurrentPageBookmark() {
+        let urlString = webView.url?.absoluteString ?? addressText
+        guard !urlString.isEmpty else { return }
+        if customBookmarks.contains(where: { $0.url == urlString }) { return }
+        let rawTitle = pageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? (webView.url?.host() ?? urlString) : String(rawTitle.prefix(28))
+        customBookmarks.append(VideoBookmark(title: title, url: urlString))
+        saveBookmarks()
+    }
+
+    func removeBookmark(_ id: UUID) {
+        customBookmarks.removeAll { $0.id == id }
+        saveBookmarks()
+    }
+
+    var isCurrentPageBookmarked: Bool {
+        let urlString = webView.url?.absoluteString ?? addressText
+        return customBookmarks.contains { $0.url == urlString }
+    }
+
+    private func saveBookmarks() {
+        guard let data = try? JSONEncoder().encode(customBookmarks) else { return }
+        UserDefaults.standard.set(data, forKey: Self.bookmarksKey)
     }
 
     /// URL を開く。URL でなければ検索する
@@ -229,6 +345,7 @@ struct VideoModeView: View {
     @State private var bigScreen = false
     @State private var bigButtonsHidden = false
     @State private var bonusPicker: Role?
+    @State private var showGames = false
     @State private var tapCount = 0
     @FocusState private var addressFocused: Bool
 
@@ -253,14 +370,18 @@ struct VideoModeView: View {
                 }
 
                 if let kind = bonusPicker {
-                    BonusPickerOverlay(kind: kind) { overlap in
-                        model.recordBonus(kind, overlap: overlap, totalGames: nil)
-                        hidePicker()
+                    BonusPickerOverlay(kind: kind, currentTotalHint: model.current.currentTotal) { overlap, totalGames in
+                        model.recordBonus(kind, overlap: overlap, totalGames: totalGames)
+                        hideOverlays()
                         tapCount += 1
                         sync()
                     } onCancel: {
-                        hidePicker()
+                        hideOverlays()
                     }
+                }
+
+                if showGames {
+                    GamesOverlay(model: model, onChange: sync, onClose: hideOverlays)
                 }
             }
         }
@@ -271,6 +392,7 @@ struct VideoModeView: View {
         .sensoryFeedback(.impact(weight: .light), trigger: tapCount)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            NowPlayingCounter.shared.suspendForVideo()
             OrientationController.allow(.allButUpsideDown)
             browser.onFullscreenRequest = { enterBigScreen() }
         }
@@ -278,6 +400,7 @@ struct VideoModeView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             browser.onFullscreenRequest = nil
             OrientationController.allow(.portrait)
+            NowPlayingCounter.shared.resumeFromVideo()
         }
     }
 
@@ -378,22 +501,59 @@ struct VideoModeView: View {
             barButton("arrow.up.left.and.arrow.down.right", label: "大画面") { enterBigScreen() }
 
             Menu {
-                ForEach(VideoBrowser.quickLinks, id: \.url) { link in
-                    Button(link.title) { browser.open(link.url) }
+                Section("広告ブロック") {
+                    Button {
+                        browser.adBlockEnabled.toggle()
+                    } label: {
+                        Label(
+                            browser.adBlockEnabled ? "広告ブロック：ON" : "広告ブロック：OFF",
+                            systemImage: browser.adBlockEnabled ? "shield.checkered" : "shield.slash"
+                        )
+                    }
                 }
-                Divider()
-                Button(browser.isLoading ? "読み込みを止める" : "再読み込み") { browser.reloadOrStop() }
-                Divider()
-                Picker("縦向きのレイアウト", selection: $overlayLayout) {
-                    Label("分割（上が動画）", systemImage: "rectangle.split.1x2").tag(false)
-                    Label("重ねる（動画を大きく）", systemImage: "rectangle.on.rectangle").tag(true)
+                Section("サイト") {
+                    ForEach(VideoBrowser.defaultBookmarks) { link in
+                        Button(link.title) { browser.open(link.url) }
+                    }
+                }
+                if !browser.customBookmarks.isEmpty {
+                    Section("保存したサイト") {
+                        ForEach(browser.customBookmarks) { bookmark in
+                            Button(bookmark.title) { browser.open(bookmark.url) }
+                        }
+                        Menu("保存したサイトを削除") {
+                            ForEach(browser.customBookmarks) { bookmark in
+                                Button(bookmark.title, role: .destructive) {
+                                    browser.removeBookmark(bookmark.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button {
+                        browser.addCurrentPageBookmark()
+                    } label: {
+                        Label(
+                            browser.isCurrentPageBookmarked ? "保存済み" : "今のページを保存",
+                            systemImage: browser.isCurrentPageBookmarked ? "bookmark.fill" : "bookmark"
+                        )
+                    }
+                    .disabled(browser.isCurrentPageBookmarked)
+                    Button(browser.isLoading ? "読み込みを止める" : "再読み込み") { browser.reloadOrStop() }
+                }
+                Section("縦向きのレイアウト") {
+                    Picker("縦向きのレイアウト", selection: $overlayLayout) {
+                        Label("分割（上が動画）", systemImage: "rectangle.split.1x2").tag(false)
+                        Label("重ねる（動画を大きく）", systemImage: "rectangle.on.rectangle").tag(true)
+                    }
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                Image(systemName: browser.adBlockEnabled ? "ellipsis.circle" : "shield.slash")
                     .font(.system(size: 18, weight: .semibold))
                     .frame(width: 40, height: 40)
             }
-            .accessibilityLabel("サイトとレイアウト")
+            .accessibilityLabel("サイトと広告ブロックとレイアウト")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -416,16 +576,22 @@ struct VideoModeView: View {
 
     private var bigTopBar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 10) {
-                ForEach(Array((leftInfo + rightInfo).enumerated()), id: \.offset) { _, item in
-                    statItem(item.0, item.1, size: 14)
+            Button {
+                showGamesOverlay()
+            } label: {
+                HStack(spacing: 10) {
+                    ForEach(Array((leftInfo + rightInfo).enumerated()), id: \.offset) { _, item in
+                        statItem(item.0, item.1, size: 14)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .background(.black.opacity(0.45), in: Capsule())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 36)
-            .background(.black.opacity(0.45), in: Capsule())
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+            .buttonStyle(.plain)
+            .accessibilityHint("タップで総回転数を入力")
 
             Spacer(minLength: 4)
 
@@ -481,12 +647,18 @@ struct VideoModeView: View {
 
     private func bottomPanel(translucent: Bool) -> some View {
         VStack(spacing: 8) {
-            HStack(spacing: 14) {
-                ForEach(Array((leftInfo + rightInfo).enumerated()), id: \.offset) { _, item in
-                    statItem(item.0, item.1, size: 16)
+            Button {
+                showGamesOverlay()
+            } label: {
+                HStack(spacing: 14) {
+                    ForEach(Array((leftInfo + rightInfo).enumerated()), id: \.offset) { _, item in
+                        statItem(item.0, item.1, size: 16)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
+            .buttonStyle(.plain)
+            .accessibilityHint("タップで総回転数を入力")
             HStack(spacing: 8) {
                 ForEach(machine.roles) { role in
                     roleButton(role, translucent: translucent, height: 60)
@@ -514,12 +686,18 @@ struct VideoModeView: View {
 
     private func sideColumn(_ roles: [Role], info: [(String, String)], showUndo: Bool, translucent: Bool) -> some View {
         VStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(info.enumerated()), id: \.offset) { _, item in
-                    statItem(item.0, item.1, size: 14)
+            Button {
+                showGamesOverlay()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(info.enumerated()), id: \.offset) { _, item in
+                        statItem(item.0, item.1, size: 14)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .accessibilityHint("タップで総回転数を入力")
             ForEach(roles) { role in
                 roleButton(role, translucent: translucent, height: 76)
             }
@@ -661,10 +839,20 @@ struct VideoModeView: View {
         sync()
     }
 
-    private func hidePicker() {
+    private func showGamesOverlay() {
+        addressFocused = false
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        withTransaction(transaction) { bonusPicker = nil }
+        withTransaction(transaction) { showGames = true }
+    }
+
+    private func hideOverlays() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            bonusPicker = nil
+            showGames = false
+        }
     }
 
     private func sync() {

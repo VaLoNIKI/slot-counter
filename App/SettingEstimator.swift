@@ -6,6 +6,8 @@ struct SettingEstimate {
     let probabilities: [Double]
     /// 計算に使った項目（"BIG", "REG", "単独/重複", "ぶどう", "チェリー"）
     let usedMetrics: [String]
+    /// 推測確率で重みづけした期待機械割（%）
+    let expectedPayout: Double
 
     var mostLikely: Int {
         (probabilities.indices.max { probabilities[$0] < probabilities[$1] } ?? 0) + 1
@@ -14,6 +16,11 @@ struct SettingEstimate {
     /// 設定の平均（期待値）
     var average: Double {
         probabilities.enumerated().reduce(0) { $0 + Double($1.offset + 1) * $1.element }
+    }
+
+    /// 1000G 回したときの期待差枚（1G = 3枚掛け）
+    var expectedDiffCoinsPer1000G: Int {
+        Int(((expectedPayout / 100.0) - 1.0) * 3000.0)
     }
 
     /// 設定 n 以上である確率
@@ -105,7 +112,13 @@ enum SettingEstimator {
         let weights = logLikelihoods.map { exp($0 - maxLog) }
         let total = weights.reduce(0, +)
         guard total > 0 else { return nil }
-        return SettingEstimate(probabilities: weights.map { $0 / total }, usedMetrics: used)
+        let probabilities = weights.map { $0 / total }
+        let expectedPayout = zip(probabilities, model.specs).reduce(0.0) { $0 + $1.0 * $1.1.payout }
+        return SettingEstimate(
+            probabilities: probabilities,
+            usedMetrics: used,
+            expectedPayout: expectedPayout
+        )
     }
 }
 

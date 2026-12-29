@@ -43,6 +43,8 @@ final class NowPlayingCounter {
 
     private(set) var isRunning = false
     var errorMessage: String?
+    /// 動画モードなどで一時停止しているか（閉じたら自動で再開する）
+    @ObservationIgnored private var suspendedForVideo = false
 
     /// 再生/一時停止ボタンで直前を取り消すか（false なら何もしない）
     var playPauseUndoes: Bool = UserDefaults.standard.object(forKey: playPauseUndoKey) as? Bool ?? true {
@@ -131,7 +133,35 @@ final class NowPlayingCounter {
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         isRunning = false
+        suspendedForVideo = false
         UserDefaults.standard.set(false, forKey: Self.enabledKey)
+    }
+
+    /// 動画モードを開くときに音声の競合を避けるため一時停止する（設定はオンのまま残す）
+    func suspendForVideo() {
+        guard isRunning else { return }
+        suspendedForVideo = true
+        volumeObservation?.invalidate()
+        volumeObservation = nil
+        restoreUserVolume()
+        player?.stop()
+        unregisterCommands()
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        interruptionObserver = nil
+        CounterModel.shared.onChange = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        isRunning = false
+    }
+
+    /// 動画モードを閉じたときに、一時停止していた再生ボタン方式を再開する
+    func resumeFromVideo() {
+        guard suspendedForVideo else { return }
+        suspendedForVideo = false
+        start()
     }
 
     // MARK: - Remote commands
