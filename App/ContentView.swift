@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showGames = false
     @State private var showMenu = false
     @State private var showHistory = false
+    @State private var showVideo = false
     /// 押したときの振動のきっかけ
     @State private var tapCount = 0
 
@@ -64,6 +65,9 @@ struct ContentView: View {
         .sheet(isPresented: $showMenu) {
             MenuView(activity: activity)
         }
+        .fullScreenCover(isPresented: $showVideo) {
+            VideoModeView()
+        }
         .sheet(isPresented: $showHistory) {
             NavigationStack {
                 SessionListView()
@@ -92,6 +96,7 @@ struct ContentView: View {
         HStack(alignment: .center) {
             machineMenu
             Spacer(minLength: 8)
+            circleButton("play.rectangle", label: "動画を見ながら数える") { showVideo = true }
             if FeatureAccess.isUnlocked(.sessionHistory) {
                 circleButton("clock.arrow.circlepath", label: "履歴") { showHistory = true }
             }
